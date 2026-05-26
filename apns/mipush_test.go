@@ -576,6 +576,34 @@ func TestSendMiPushIncludesStatusAndBodyForDecodeError(t *testing.T) {
 	}
 }
 
+func TestSendMiPushAcceptsSuccessfulResponseWithObjectData(t *testing.T) {
+	restoreMiPushStateForTest(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":"ok","code":0,"description":"成功","data":{"day_acked":"1","id":"scm-test","day_quota":"10000"},"info":"Received push messages for 1 REGID"}`))
+	}))
+	defer server.Close()
+
+	configureMiPush(MiPushConfig{
+		AppSecret:      "secret-http-5",
+		PackageName:    "com.example.app",
+		BaseURL:        server.URL,
+		MaxClientCount: 1,
+	})
+
+	code, err := sendMiPush(&PushMessage{
+		DeviceToken: "reg-http-5",
+		Body:        "body",
+	})
+	if err != nil {
+		t.Fatalf("want success for object data response, got %v", err)
+	}
+	if code != 200 {
+		t.Fatalf("want status code 200, got %d", code)
+	}
+}
+
 func TestReCreateAPNSReconfiguresMiPushPoolWithoutAPNSSetup(t *testing.T) {
 	restoreMiPushStateForTest(t)
 

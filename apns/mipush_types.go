@@ -13,6 +13,6 @@ type miPushResponse struct {
 	Result      string `json:"result"`
 	Code        int    `json:"code"`
 	Description string `json:"description"`
-	Data        string `json:"data"`
+	Data        any    `json:"data"`
 	Info        string `json:"info"`
 }
