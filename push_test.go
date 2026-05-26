@@ -2,33 +2,61 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"flag"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
-	"io"
-
+	"github.com/finb/bark-server/v2/apns"
 	"github.com/finb/bark-server/v2/database"
 	"github.com/gofiber/fiber/v2"
 	jsoniter "github.com/json-iterator/go"
+	"github.com/urfave/cli/v2"
 )
 
-// Before running the tests, a valid deviceToken must be set. Otherwise, the tests will fail.
 const (
-	deviceToken = ""
-	key         = "MemoryBaseKey"
+	key                = "MemoryBaseKey"
+	testRegistrationID = "test-registration-id"
+	testMiPushSecret   = "test-secret"
+	testPackageName    = "com.example.app"
+	defaultMiPushBody  = `{"result":"ok","code":0,"description":"accepted"}`
 )
 
-var app *fiber.App
+var (
+	app                 *fiber.App
+	defaultMiPushServer *httptest.Server
+	fakeMiPushStateMu   sync.Mutex
+	fakeMiPushState     = fakeMiPushResponse{
+		statusCode:   http.StatusOK,
+		responseBody: defaultMiPushBody,
+	}
+)
+
+type fakeMiPushResponse struct {
+	statusCode   int
+	responseBody string
+}
 
 func TestMain(m *testing.M) {
-	if deviceToken == "" {
-		panic("deviceToken is not set")
-	}
+	restoreFakeMiPushResponse(fakeMiPushResponse{
+		statusCode:   http.StatusOK,
+		responseBody: defaultMiPushBody,
+	})
+	defaultMiPushServer = newFakeMiPushServer()
+	apns.ConfigureMiPush(testMiPushSecret, testPackageName, defaultMiPushServer.URL, 1)
+
 	db = database.NewMemBase()
-	db.SaveDeviceTokenByKey(key, deviceToken)
+	_, _ = db.SaveDeviceTokenByKey(key, testRegistrationID)
 	app = NewServer()
-	m.Run()
+
+	code := m.Run()
+	defaultMiPushServer.Close()
+	os.Exit(code)
 }
 
 func TestRegister(t *testing.T) {
@@ -36,7 +64,7 @@ func TestRegister(t *testing.T) {
 		{
 			Name:           "Normal registration",
 			Method:         "GET",
-			URL:            "/register?devicetoken=" + deviceToken,
+			URL:            "/register?devicetoken=" + testRegistrationID,
 			Body:           "",
 			IsJson:         false,
 			WantStatusCode: 200,
@@ -44,7 +72,7 @@ func TestRegister(t *testing.T) {
 		{
 			Name:           "Registration with key",
 			Method:         "GET",
-			URL:            "/register?key=" + key + "&devicetoken=" + deviceToken,
+			URL:            "/register?key=" + key + "&devicetoken=" + testRegistrationID,
 			Body:           "",
 			IsJson:         false,
 			WantStatusCode: 200,
@@ -52,7 +80,7 @@ func TestRegister(t *testing.T) {
 		{
 			Name:           "Registration with wrong key",
 			Method:         "GET",
-			URL:            "/register?key=" + "wrongKey" + "&devicetoken=" + deviceToken,
+			URL:            "/register?key=" + "wrongKey" + "&devicetoken=" + testRegistrationID,
 			Body:           "",
 			IsJson:         false,
 			WantStatusCode: 500,
@@ -264,6 +292,127 @@ func TestBatchPush(t *testing.T) {
 	})
 }
 
+func TestPushReturns500WhenMiPushFails(t *testing.T) {
+	snapshot := snapshotFakeMiPushResponse()
+	setFakeMiPushResponse(http.StatusOK, `{"result":"error","code":500,"description":"upstream failed"}`)
+	t.Cleanup(func() {
+		restoreFakeMiPushResponse(snapshot)
+	})
+
+	Endpoint(t, []APITestCase{
+		{
+			Name:           "POST V2 push returns 500 when MiPush errors",
+			Method:         "POST",
+			URL:            "/push",
+			Body:           `{"title":"title","body":"body","device_key":"` + key + `"}`,
+			IsJson:         true,
+			WantStatusCode: 500,
+		},
+	})
+
+	restoreFakeMiPushResponse(snapshot)
+
+	Endpoint(t, []APITestCase{
+		{
+			Name:           "POST V2 push returns 200 after fake MiPush response restored",
+			Method:         "POST",
+			URL:            "/push",
+			Body:           `{"title":"title","body":"body","device_key":"` + key + `"}`,
+			IsJson:         true,
+			WantStatusCode: 200,
+		},
+	})
+}
+
+func TestPushDoesNotClearRegistrationIDWhenMiPushFails(t *testing.T) {
+	snapshot := snapshotFakeMiPushResponse()
+	setFakeMiPushResponse(http.StatusOK, `{"result":"error","code":500,"description":"upstream failed"}`)
+	t.Cleanup(func() {
+		restoreFakeMiPushResponse(snapshot)
+	})
+
+	if _, err := db.SaveDeviceTokenByKey(key, testRegistrationID); err != nil {
+		t.Fatalf("reset device token: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "http://example.com/push", bytes.NewBufferString(`{"title":"title","body":"body","device_key":"`+key+`"}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(res.Body)
+		t.Fatalf("want %d, got %d, res: %s", http.StatusInternalServerError, res.StatusCode, string(body))
+	}
+
+	deviceToken, err := db.DeviceTokenByKey(key)
+	if err != nil {
+		t.Fatalf("lookup device token: %v", err)
+	}
+	if deviceToken != testRegistrationID {
+		t.Fatalf("want registration_id %q to be preserved, got %q", testRegistrationID, deviceToken)
+	}
+}
+
+func TestPushDoesNotClearRegistrationIDWhenProviderReturns410BadDeviceToken(t *testing.T) {
+	restorePushProvider := stubPushProviderForTest(func(msg *apns.PushMessage) (int, error) {
+		return 410, errors.New("BadDeviceToken")
+	})
+	t.Cleanup(restorePushProvider)
+
+	if _, err := db.SaveDeviceTokenByKey(key, testRegistrationID); err != nil {
+		t.Fatalf("reset device token: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "http://example.com/push", bytes.NewBufferString(`{"title":"title","body":"body","device_key":"`+key+`"}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(res.Body)
+		t.Fatalf("want %d, got %d, res: %s", http.StatusInternalServerError, res.StatusCode, string(body))
+	}
+
+	deviceToken, err := db.DeviceTokenByKey(key)
+	if err != nil {
+		t.Fatalf("lookup device token: %v", err)
+	}
+	if deviceToken != testRegistrationID {
+		t.Fatalf("want registration_id %q to be preserved after 410/BadDeviceToken, got %q", testRegistrationID, deviceToken)
+	}
+}
+
+func TestRunServerReturnsErrorWhenMiPushConfigMissing(t *testing.T) {
+	db = nil
+
+	set := flagSetForTest(t, map[string]string{
+		"mipush-app-secret":   "",
+		"mipush-package-name": "",
+		"mipush-base-url":     "https://example.invalid",
+		"max-apns-client-count": "1",
+	})
+	ctx := cli.NewContext(nil, set, nil)
+
+	if err := runServer(ctx); err == nil {
+		t.Fatal("want runServer to fail fast when MiPush config is missing")
+	}
+}
+
 type APITestCase struct {
 	Name           string
 	Method         string
@@ -296,7 +445,7 @@ func NewServer() *fiber.App {
 func Endpoint(t *testing.T, tc []APITestCase) {
 	for _, tt := range tc {
 		t.Run(tt.Name, func(t *testing.T) {
-			req, _ := http.NewRequest(tt.Method, tt.URL, bytes.NewBufferString(tt.Body))
+			req, _ := http.NewRequest(tt.Method, "http://example.com"+tt.URL, bytes.NewBufferString(tt.Body))
 			if tt.IsJson {
 				req.Header.Set("Content-Type", "application/json")
 			} else {
@@ -316,4 +465,59 @@ func Endpoint(t *testing.T, tc []APITestCase) {
 		// Prevent rate limiting by sending requests too quickly
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func newFakeMiPushServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		response := snapshotFakeMiPushResponse()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(response.statusCode)
+		_, _ = w.Write([]byte(response.responseBody))
+	}))
+}
+
+func snapshotFakeMiPushResponse() fakeMiPushResponse {
+	fakeMiPushStateMu.Lock()
+	defer fakeMiPushStateMu.Unlock()
+
+	return fakeMiPushState
+}
+
+func setFakeMiPushResponse(statusCode int, responseBody string) {
+	restoreFakeMiPushResponse(fakeMiPushResponse{
+		statusCode:   statusCode,
+		responseBody: responseBody,
+	})
+}
+
+func restoreFakeMiPushResponse(response fakeMiPushResponse) {
+	fakeMiPushStateMu.Lock()
+	defer fakeMiPushStateMu.Unlock()
+
+	fakeMiPushState = response
+}
+
+func stubPushProviderForTest(stub func(msg *apns.PushMessage) (int, error)) func() {
+	original := pushMessageToProvider
+	pushMessageToProvider = stub
+	return func() {
+		pushMessageToProvider = original
+	}
+}
+
+func flagSetForTest(t *testing.T, values map[string]string) *flag.FlagSet {
+	t.Helper()
+
+	set := flag.NewFlagSet("test", flag.ContinueOnError)
+	for _, flg := range getAppFlags() {
+		if err := flg.Apply(set); err != nil {
+			t.Fatalf("apply flag %q: %v", flg.Names()[0], err)
+		}
+	}
+	for key, value := range values {
+		if err := set.Set(key, value); err != nil {
+			t.Fatalf("set flag %q: %v", key, err)
+		}
+	}
+	return set
 }

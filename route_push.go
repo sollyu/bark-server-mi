@@ -15,6 +15,7 @@ import (
 
 // Maximum number of batch pushes allowed, -1 means no limit
 var maxBatchPushCount = -1
+var pushMessageToProvider = apns.Push
 
 func init() {
 	// V2 API
@@ -263,12 +264,7 @@ func push(params map[string]interface{}) (int, error) {
 
 	msg.DeviceToken = deviceToken
 
-	code, err := apns.Push(&msg)
-
-	// Invalid token, delete it from database.
-	if code == 410 || (code == 400 && strings.Contains(err.Error(), "BadDeviceToken")) {
-		_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "")
-	}
+	_, err = pushMessageToProvider(&msg)
 	if err != nil {
 		return 500, fmt.Errorf("push failed: %v", err)
 	}

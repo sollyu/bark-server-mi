@@ -4,6 +4,12 @@
 
 [Bark](https://github.com/Finb/Bark) is an iOS App which allows you to push customed notifications to your iPhone.
 
+## MiPush 版说明
+
+本分支服务端底层推送通道已从 APNS 改为 Xiaomi MiPush，但接口仍保留 Bark 风格的 `/register`、`/push`、`/mcp`。
+
+注册时上传的 `device_token` 在本分支中表示 Xiaomi MiPush `registration_id`。
+
 ## Installation
 
 ### For Docker User
@@ -64,6 +70,27 @@ task linux_amd64_v3
 ### Use MySQL instead of Bbolt
 
 Just run the server with `-dsn=user:pass@tcp(mysql_host)/bark`, it will use MySQL instead of file database Bbolt
+
+### MiPush 环境变量
+
+运行本分支时需要：
+
+- `BARK_SERVER_MIPUSH_APP_SECRET`
+- `BARK_SERVER_MIPUSH_PACKAGE_NAME`
+
+可选：
+
+- `BARK_SERVER_MIPUSH_BASE_URL`，默认 `https://api.xmpush.xiaomi.com`
+
+`BARK_SERVER_MAX_APNS_CLIENT_COUNT` 仍沿用，但在本分支中表示 MiPush HTTP client pool size。
+
+MiPush HTTP 请求会同步携带 `regid` 和 `registration_id`，以兼容不同版本的服务端参数名。
+
+启动示例：
+
+```sh
+./bark-server --addr 0.0.0.0:8080 --data ./bark-data --mipush-app-secret YOUR_APP_SECRET --mipush-package-name com.example.app
+```
 
 ## Others
 

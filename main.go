@@ -46,6 +46,16 @@ func main() {
 	}
 }
 func runServer(c *cli.Context) error {
+	apns.ConfigureMiPush(
+		c.String("mipush-app-secret"),
+		c.String("mipush-package-name"),
+		c.String("mipush-base-url"),
+		c.Int("max-apns-client-count"),
+	)
+	if err := apns.ValidateMiPushConfig(); err != nil {
+		return err
+	}
+
 	network := determineNetwork(c)
 	fiberApp := createFiberApp(c, network)
 	setupRouter(c, fiberApp)
@@ -293,6 +303,24 @@ func getAppFlags() []cli.Flag {
 			EnvVars: []string{"BARK_SERVER_MAX_APNS_CLIENT_COUNT"},
 			Value:   1,
 			Action:  func(ctx *cli.Context, v int) error { return apns.ReCreateAPNS(v) },
+		},
+		&cli.StringFlag{
+			Name:    "mipush-app-secret",
+			Usage:   "Xiaomi MiPush app secret",
+			EnvVars: []string{"BARK_SERVER_MIPUSH_APP_SECRET"},
+			Value:   "",
+		},
+		&cli.StringFlag{
+			Name:    "mipush-package-name",
+			Usage:   "Xiaomi MiPush restricted package name",
+			EnvVars: []string{"BARK_SERVER_MIPUSH_PACKAGE_NAME"},
+			Value:   "",
+		},
+		&cli.StringFlag{
+			Name:    "mipush-base-url",
+			Usage:   "Xiaomi MiPush API base URL",
+			EnvVars: []string{"BARK_SERVER_MIPUSH_BASE_URL"},
+			Value:   "https://api.xmpush.xiaomi.com",
 		},
 		&cli.IntFlag{
 			Name:    "concurrency",

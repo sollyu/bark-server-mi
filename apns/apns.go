@@ -1,20 +1,6 @@
 package apns
 
-import (
-	"crypto/tls"
-	"crypto/x509"
-	"fmt"
-	"net/http"
-	"runtime"
-	"strings"
-	"time"
-
-	"github.com/mritd/logger"
-	"github.com/sideshow/apns2"
-	"github.com/sideshow/apns2/payload"
-	"github.com/sideshow/apns2/token"
-	"golang.org/x/net/http2"
-)
+import "fmt"
 
 type PushMessage struct {
 	Id          string `form:"id,omitempty" json:"id,omitempty" xml:"id,omitempty" query:"id,omitempty"`
@@ -38,113 +24,17 @@ func (p PushMessage) IsDelete() bool {
 	return val == "1" || val == 1 || val == 1.0
 }
 
-const (
-	topic          = "me.fin.bark"
-	keyID          = "LH4T9V5U4R"
-	teamID         = "5U8LBRXG3A"
-	PayloadMaximum = 4096
-)
-
-var clients = make(chan *apns2.Client, 1)
-
-// Initialize APNS client pool
-func init() {
-	ReCreateAPNS(1)
-}
+const PayloadMaximum = 4096
 
 func ReCreateAPNS(maxClientCount int) error {
 	if maxClientCount < 1 {
 		return fmt.Errorf("invalid number of clients")
 	}
 
-	authKey, err := token.AuthKeyFromBytes([]byte(apnsPrivateKey))
-	if err != nil {
-		logger.Fatalf("failed to create APNS auth key: %v", err)
-	}
-
-	var rootCAs *x509.CertPool
-	if runtime.GOOS == "windows" {
-		rootCAs = x509.NewCertPool()
-	} else {
-		rootCAs, err = x509.SystemCertPool()
-		if err != nil {
-			logger.Fatalf("failed to get rootCAs: %v", err)
-		}
-	}
-
-	for _, ca := range apnsCAs {
-		rootCAs.AppendCertsFromPEM([]byte(ca))
-	}
-
-	clients = make(chan *apns2.Client, maxClientCount)
-
-	for i := 0; i < min(runtime.NumCPU(), maxClientCount); i++ {
-		client := &apns2.Client{
-			Token: &token.Token{
-				AuthKey: authKey,
-				KeyID:   keyID,
-				TeamID:  teamID,
-			},
-			HTTPClient: &http.Client{
-				Transport: &http2.Transport{
-					DialTLS: apns2.DialTLS,
-					TLSClientConfig: &tls.Config{
-						RootCAs: rootCAs,
-					},
-				},
-				Timeout: apns2.HTTPClientTimeout,
-			},
-			Host: apns2.HostProduction,
-		}
-		logger.Infof("create apns client: %d", i)
-		clients <- client
-	}
-
-	logger.Info("init apns client success...")
+	reconfigureMiPushClientPool(maxClientCount)
 	return nil
 }
 
 func Push(msg *PushMessage) (code int, err error) {
-	pl := payload.NewPayload().MutableContent()
-	pushType := apns2.PushTypeAlert
-	if msg.IsDelete() {
-		// Silent push notification
-		pl = pl.ContentAvailable()
-		pushType = apns2.PushTypeBackground
-	} else {
-		// Regular push notification
-		pl = pl.AlertTitle(msg.Title).
-			AlertSubtitle(msg.Subtitle).
-			AlertBody(msg.Body).
-			Sound(msg.Sound).
-			Category("myNotificationCategory")
-		group, exist := msg.ExtParams["group"]
-		if exist {
-			pl = pl.ThreadID(group.(string))
-		}
-	}
-
-	for k, v := range msg.ExtParams {
-		// Change all parameter names to lowercase to prevent inconsistent capitalization
-		pl.Custom(strings.ToLower(k), fmt.Sprintf("%v", v))
-	}
-
-	client := <-clients // grab a client from the pool
-	clients <- client   // add the client back to the pool
-
-	resp, err := client.Push(&apns2.Notification{
-		CollapseID:  msg.Id,
-		DeviceToken: msg.DeviceToken,
-		Topic:       topic,
-		Payload:     pl,
-		Expiration:  time.Now().Add(24 * time.Hour),
-		PushType:    pushType,
-	})
-	if err != nil {
-		return 500, err
-	}
-	if resp.StatusCode != 200 {
-		return resp.StatusCode, fmt.Errorf(resp.Reason)
-	}
-	return 200, nil
+	return sendMiPush(msg)
 }
